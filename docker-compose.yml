@@ -1,0 +1,19 @@
+# wa_gateway di VPS:  docker compose up -d --build
+# Dashboard QR: https://gw.atoai.id/qr  (Nginx -> 127.0.0.1:3006)
+name: wa_gateway
+
+services:
+  gateway:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      WA_DB: /data/session.db
+      TZ: Asia/Jakarta
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-3006}:3000"   # 3000/3001 sudah dipakai WAHA di VPS
+    volumes:
+      - wa_data:/data                             # sesi login WhatsApp (jangan dihapus = tidak perlu scan ulang)
+
+volumes:
+  wa_data:

@@ -1,0 +1,14 @@
+cd /d D:\Dev\python\wa_gateway
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+copy .env.example .env
+notepad .env
+
+python -c "import secrets; print(secrets.token_hex(32))"
+a59dd64f78fda98ca6fc8d18336d648be410bf118304c714a91baf9366232578
+
+uvicorn app.main:app --port 3002
+
+--dalam 1 baris
+python -m venv .venv && .venv\Scripts\activate && pip install -r requirements.txt

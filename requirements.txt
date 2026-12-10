@@ -1,0 +1,6 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+httpx>=0.27
+python-dotenv>=1.0
+neonize>=0.12,<0.13   # butuh Python 3.11+
+segno>=1.6

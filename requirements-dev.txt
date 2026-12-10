@@ -1,0 +1,5 @@
+pytest>=8
+fastapi>=0.110
+httpx>=0.27
+python-dotenv>=1.0
+segno>=1.6
