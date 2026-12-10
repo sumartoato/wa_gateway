@@ -58,6 +58,29 @@ curl http://127.0.0.1:3006/health
 
 Then add the DNS record `gw.atoai.id`, install `deploy/nginx/gw.atoai.id.conf` and run `certbot --nginx -d gw.atoai.id`, and scan the QR at `https://gw.atoai.id/qr`.
 
+## CI/CD (GitHub Actions)
+
+[.github/workflows/ci-cd.yml](.github/workflows/ci-cd.yml): every push and pull request to `main` runs `pytest` and a Docker build. A push to `main` (or a manual run) then deploys: the source is copied with `rsync` to `/home/deploy/apps/gw/` on the VPS, `docker compose up -d --build` restarts the container, and the job checks `http://127.0.0.1:3006/health` on the server and `https://gw.atoai.id/health`. The server's `.env` and the WhatsApp session volume are never touched.
+
+One-time setup on the VPS (user `deploy`, member of the `docker` group, `rsync` installed):
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/gh_deploy -N ""           # on your PC
+ssh-copy-id -i ~/.ssh/gh_deploy.pub deploy@<vps>
+ssh deploy@<vps> 'mkdir -p /home/deploy/apps/gw && sudo apt-get install -y rsync'
+scp .env deploy@<vps>:/home/deploy/apps/gw/.env            # or create it from .env.example on the server
+```
+
+Repository secrets (Settings → Secrets and variables → Actions):
+
+| Secret | Value |
+| --- | --- |
+| `SSH_HOST` | VPS IP or hostname |
+| `SSH_PRIVATE_KEY` | contents of `~/.ssh/gh_deploy` |
+| `SSH_USER` | optional, default `deploy` |
+| `SSH_PORT` | optional, default `22` |
+| `SSH_KNOWN_HOSTS` | optional, output of `ssh-keyscan <vps>` (otherwise scanned on each run) |
+
 ## Use with wa_collection
 
 In wa_collection's `.env`:

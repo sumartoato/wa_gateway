@@ -1,0 +1,118 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP_DIR: /home/deploy/apps/gw
+  APP_URL: https://gw.atoai.id
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run tests
+        run: pytest -q
+
+      - name: Build Docker image
+        run: docker build -t wa_gateway:ci .
+
+  deploy:
+    name: Deploy to gw.atoai.id
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://gw.atoai.id
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "${SSH_PORT:-22}" -H "$SSH_HOST" > ~/.ssh/known_hosts
+          fi
+          cat > ~/.ssh/config <<EOF
+          Host vps
+            HostName $SSH_HOST
+            User ${{ secrets.SSH_USER || 'deploy' }}
+            Port ${SSH_PORT:-22}
+            IdentityFile ~/.ssh/id_deploy
+            IdentitiesOnly yes
+          EOF
+
+      - name: Upload source
+        run: |
+          ssh vps "mkdir -p '$APP_DIR'"
+          # .env dan data/ di server tidak disentuh (rahasia & sesi login WhatsApp).
+          rsync -az --delete \
+            --exclude '.git/' --exclude '.github/' \
+            --exclude '.env' --exclude '.env.*' --include '.env.example' \
+            --exclude '.venv/' --exclude 'data/' --exclude 'tests/' \
+            --exclude '__pycache__/' --exclude '.pytest_cache/' \
+            --exclude 'wa_gateway.txt' \
+            ./ "vps:$APP_DIR/"
+
+      - name: Build & restart container
+        run: |
+          ssh vps "APP_DIR='$APP_DIR' GIT_SHA='${{ github.sha }}' bash -s" <<'EOF'
+          set -euo pipefail
+          cd "$APP_DIR"
+          if [ ! -f .env ]; then
+            echo "::error::$APP_DIR/.env belum ada. Salin dari .env.example dan isi dulu di server."
+            exit 1
+          fi
+          echo "$GIT_SHA" > REVISION
+          docker compose up -d --build --remove-orphans
+          docker image prune -f >/dev/null
+
+          port=$(grep -E '^GATEWAY_PORT=' .env | cut -d= -f2 || true)
+          port=${port:-3006}
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:$port/health"; then echo; echo "Healthy"; exit 0; fi
+            sleep 2
+          done
+          echo "::error::Health check lokal gagal"
+          docker compose logs --tail=100 gateway
+          exit 1
+          EOF
+
+      - name: Public health check
+        run: |
+          for i in $(seq 1 10); do
+            if curl -fsS "$APP_URL/health"; then echo; exit 0; fi
+            sleep 3
+          done
+          echo "::error::$APP_URL/health tidak bisa diakses"
+          exit 1
