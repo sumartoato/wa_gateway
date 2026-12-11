@@ -14,4 +14,5 @@ class Settings:
         e.strip() for e in os.getenv("WEBHOOK_EVENTS", "message").split(",") if e.strip()))
     dashboard_user: str = field(default_factory=lambda: os.getenv("DASHBOARD_USERNAME", "admin"))
     dashboard_password: str = field(default_factory=lambda: os.getenv("DASHBOARD_PASSWORD", ""))
+    history_dir: str = field(default_factory=lambda: os.getenv("HISTORY_DIR", "log/log_history"))
     wa_enabled: bool = field(default_factory=lambda: os.getenv("WA_ENABLED", "true").lower() != "false")

@@ -9,11 +9,11 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import webhook
+from app import history, webhook
 from app.config import Settings
 from app.jids import chat_id_to_parts, jid_to_chat_id
 from app.main import app
-from app.wa import WhatsAppSession, message_payload
+from app.wa import WhatsAppSession, logout_reason, message_payload
 
 
 class FakeSession(WhatsAppSession):
@@ -40,7 +40,7 @@ class FakeSession(WhatsAppSession):
         return "6281234567890@c.us"
 
 
-SETTINGS = Settings(api_key="kunci", dashboard_password="rahasia", wa_enabled=False)
+SETTINGS = Settings(api_key="kunci", dashboard_password="rahasia", wa_enabled=False, history_dir="")
 KEY = {"X-Api-Key": "kunci"}
 
 
@@ -183,3 +183,137 @@ def test_send_ke_lid_dialihkan_ke_nomor_hp():
         pytest.skip("neonize (Python 3.11+) tidak terpasang")
     assert asyncio.run(wa.send_text("111@lid", "halo")) == "X1"
     assert sent == [("628123", "s.whatsapp.net")]
+
+
+# ------------------------------------------------------------------ logout -> QR baru
+class _OldClient:
+    def __init__(self):
+        self.stopped, self.logged_out = False, False
+        self._stop_finalizer = NS(detached=False)
+        self._stop_finalizer.detach = lambda: setattr(self._stop_finalizer, "detached", True)
+
+    async def stop(self):
+        self.stopped = True
+
+    async def logout(self):
+        self.logged_out = True
+
+
+class _RestartSession(WhatsAppSession):
+    def __init__(self, settings):
+        super().__init__(settings)
+        self.starts = 0
+
+    async def start(self):
+        await self._release_client()
+        self.starts += 1
+        self.status = "STARTING"
+
+
+def test_restart_lepas_client_lama_lalu_start_lagi():
+    wa = _RestartSession(SETTINGS)
+    old = wa.client = _OldClient()
+    wa.status = "FAILED"
+    asyncio.run(wa.restart(delay=0))
+    # finalizer dilepas: GC client lama tidak boleh memanggil Stop(uuid) milik client baru
+    assert old.stopped and old._stop_finalizer.detached
+    assert wa.starts == 1 and wa.status == "STARTING" and wa.client is None
+
+
+def test_restart_tidak_jalan_dua_kali_atau_saat_stop():
+    wa = _RestartSession(SETTINGS)
+
+    async def dua_kali():
+        await asyncio.gather(wa.restart(delay=0.01), wa.restart(delay=0.01))
+
+    asyncio.run(dua_kali())
+    assert wa.starts == 1
+    wa._stopping = True
+    asyncio.run(wa.restart(delay=0))
+    assert wa.starts == 1
+
+
+def test_logout_api_memicu_restart():
+    wa = _RestartSession(SETTINGS)
+    old = wa.client = _OldClient()
+    wa.status, wa.me = "WORKING", {"id": "628@c.us"}
+
+    async def jalan():
+        await wa.logout()
+        assert wa.status == "FAILED" and wa.me is None
+        await asyncio.gather(*wa._tasks)
+
+    asyncio.run(jalan())
+    assert old.logged_out and wa.starts == 1
+
+
+def test_task_connect_lama_tidak_memicu_reconnect():
+    wa = WhatsAppSession(SETTINGS)
+
+    async def jalan():
+        old_task = asyncio.create_task(asyncio.sleep(0))
+        await old_task
+        wa.status, wa._connect_task = "SCAN_QR_CODE", None  # client lama sudah dilepas restart()
+        wa._on_connect_done(old_task)
+        assert wa.status == "SCAN_QR_CODE" and not wa._tasks
+
+    asyncio.run(jalan())
+
+
+# ------------------------------------------------------------------ riwayat login (log/log_history)
+def _read_history(directory):
+    files = list(directory.glob("*.jsonl"))
+    assert len(files) == 1
+    return [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+
+
+def test_riwayat_ditulis_json_per_baris(tmp_path):
+    d = tmp_path / "log" / "log_history"
+    history.record(str(d), "qr_shown", "default")
+    history.record(str(d), "connected", "default", phone="628123", pushName=None)
+    rows = _read_history(d)
+    assert [r["event"] for r in rows] == ["qr_shown", "connected"]
+    assert rows[1]["phone"] == "628123" and "pushName" not in rows[1]  # None tidak ditulis
+    assert rows[0]["session"] == "default" and rows[0]["time"][10] == "T"
+    assert history.record("", "qr_shown", "default") is None  # HISTORY_DIR kosong = mati
+
+
+def test_riwayat_gagal_tulis_tidak_error(tmp_path):
+    blocker = tmp_path / "bukan-folder"
+    blocker.write_text("x")
+    assert history.record(str(blocker / "sub"), "qr_shown", "default") is None
+
+
+def test_logout_api_mencatat_nomor(tmp_path):
+    from dataclasses import replace
+
+    wa = _RestartSession(replace(SETTINGS, history_dir=str(tmp_path)))
+    wa.client = _OldClient()
+    wa.status, wa.me = "WORKING", {"id": "6281234567890@c.us", "pushName": "Toko"}
+
+    async def jalan():
+        await wa.logout()
+        await asyncio.gather(*wa._tasks)
+
+    asyncio.run(jalan())
+    (row,) = _read_history(tmp_path)
+    assert row["event"] == "logged_out" and row["source"] == "api"
+    assert row["phone"] == "6281234567890" and row["pushName"] == "Toko"
+
+
+def test_nama_alasan_logout():
+    try:
+        import neonize  # noqa: F401
+    except Exception:
+        pytest.skip("neonize (Python 3.11+) tidak terpasang")
+    assert logout_reason(2) == "LOGGED_OUT" and logout_reason(3) == "TEMP_BANNED"
+    assert logout_reason(999) == "999"
+
+
+def test_preview_isi_pesan_untuk_log():
+    from app.wa import preview
+
+    assert preview("halo\napa kabar", False) == "'halo apa kabar'"
+    assert preview("", True) == "[media]"
+    assert preview("foto", True) == "[media] foto"
+    assert len(preview("x" * 200, False)) <= 62

@@ -52,11 +52,14 @@ async def deliver(url: str, key: str, event: dict, client: httpx.AsyncClient | N
                 r = await client.post(url, content=body, headers=headers_for(body, key))
                 if r.status_code < 500:
                     if r.status_code >= 400:
-                        log.warning("webhook ditolak %s (tidak dicoba ulang)", r.status_code)
+                        log.warning("webhook ditolak %s (tidak dicoba ulang): %s", r.status_code, r.text[:200])
+                    else:
+                        log.info("webhook %s terkirim: HTTP %s", event["event"], r.status_code)
                     return r.status_code < 400
                 log.warning("webhook %s, percobaan %d", r.status_code, attempt + 1)
             except httpx.HTTPError as e:
-                log.warning("webhook gagal (%s), percobaan %d", type(e).__name__, attempt + 1)
+                log.warning("webhook gagal (%s: %s), percobaan %d", type(e).__name__, e, attempt + 1)
+        log.error("webhook %s ke %s gagal setelah %d percobaan", event["event"], url, len(delays) + 1)
         return False
     finally:
         if own:

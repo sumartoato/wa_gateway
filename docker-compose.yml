@@ -9,11 +9,13 @@ services:
     env_file: .env
     environment:
       WA_DB: /data/session.db
+      HISTORY_DIR: /app/log/log_history
       TZ: Asia/Jakarta
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-3006}:3000"   # 3000/3001 sudah dipakai WAHA di VPS
     volumes:
       - wa_data:/data                             # sesi login WhatsApp (jangan dihapus = tidak perlu scan ulang)
+      - ./log/log_history:/app/log/log_history    # riwayat QR/login/logout (JSON Lines per hari) di host
 
 volumes:
   wa_data:

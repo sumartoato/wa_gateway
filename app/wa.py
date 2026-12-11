@@ -8,7 +8,7 @@ import io
 import logging
 from pathlib import Path
 
-from app import webhook
+from app import history, webhook
 from app.config import Settings
 from app.jids import chat_id_to_parts, jid_to_chat_id
 
@@ -24,6 +24,8 @@ class WhatsAppSession:
         self.client = None
         self._tasks: set[asyncio.Task] = set()
         self._stopping = False
+        self._restarting = False
+        self._connect_task: asyncio.Task | None = None
         self.lid_map: dict[str, str] = {}  # '123@lid' -> '628xx@c.us', diisi dari SenderAlt pesan masuk
         self.retry_seconds = 15
 
@@ -33,15 +35,25 @@ class WhatsAppSession:
         from neonize.aioze.events import ConnectedEv, LoggedOutEv, MessageEv, PairStatusEv
 
         Path(self.s.db_path).parent.mkdir(parents=True, exist_ok=True)
+        await self._release_client()
         self.client = client = NewAClient(self.s.db_path)
         self.status = "STARTING"
 
         async def on_qr(_, data: bytes):
+            first = self.status != "SCAN_QR_CODE"  # QR berganti tiap ~20 detik: catat sekali per siklus
             self.qr, self.status = data, "SCAN_QR_CODE"
-            log.info("QR baru tersedia: buka /qr untuk scan")
+            if first:
+                log.info("QR baru tersedia: buka /qr untuk scan")
+                self._history("qr_shown")
 
         async def on_pair(_, ev):
-            log.info("pairing: %s", "berhasil" if ev.Status == 2 else f"gagal {ev.Error}")
+            ok = ev.Status == 2
+            log.info("pairing: %s", "berhasil" if ok else f"gagal {ev.Error}")
+            if ok:
+                self._history("paired", phone=ev.ID.User or None, businessName=ev.BusinessName or None,
+                              platform=ev.Platform or None)
+            else:
+                self._history("pair_failed", error=ev.Error or None)
 
         async def on_connected(c, _):
             self.qr, self.status = None, "WORKING"
@@ -51,10 +63,18 @@ class WhatsAppSession:
             except Exception:
                 log.exception("get_me gagal")
             log.info("WORKING sebagai %s", (self.me or {}).get("id"))
+            self._history("connected", **self._me_fields())
 
         async def on_logged_out(_, ev):
-            self.status, self.me = "FAILED", None
-            log.warning("logged out (reason %s): QR baru akan muncul di /qr", ev.Reason)
+            # Perangkat dilepas dari HP (atau sesi ditolak). whatsmeow sudah menghapus kredensial di store,
+            # tapi client ini tidak membuat QR baru: jalankan client baru supaya QR muncul di /qr.
+            reason = logout_reason(ev.Reason)
+            if not (self.status == "FAILED" and self.me is None):  # logout lewat API sudah dicatat
+                self._history("logged_out", **self._me_fields(), reason=reason,
+                              source="startup" if ev.OnConnect else "phone")
+            self.status, self.me, self.qr = "FAILED", None, None
+            log.warning("logged out (reason %s): memulai ulang untuk QR baru", reason)
+            self._spawn(self.restart())
 
         async def on_message(_, ev):
             self._spawn(self.forward_message(ev))
@@ -64,11 +84,12 @@ class WhatsAppSession:
         client.event(ConnectedEv)(on_connected)
         client.event(LoggedOutEv)(on_logged_out)
         client.event(MessageEv)(on_message)
-        task = await client.connect()
+        self._connect_task = task = await client.connect()
         task.add_done_callback(self._on_connect_done)
 
     def _on_connect_done(self, task: asyncio.Task) -> None:
-        if self._stopping or task.cancelled():
+        # Task client lama yang sengaja dihentikan (restart) tidak boleh memicu sambung ulang kedua.
+        if self._stopping or task.cancelled() or task is not self._connect_task:
             return
         if task.exception():
             log.error("koneksi WhatsApp berhenti: %s", task.exception())
@@ -86,6 +107,36 @@ class WhatsAppSession:
                 log.exception("sambung ulang gagal")
                 self._spawn(self._reconnect_later())
 
+    async def restart(self, delay: float = 2) -> None:
+        """Hentikan client sekarang lalu jalankan yang baru (setelah logout: menghasilkan QR baru)."""
+        if self._restarting or self._stopping:
+            return
+        self._restarting = True
+        try:
+            await self._release_client()
+            await asyncio.sleep(delay)
+            if not self._stopping:
+                await self.start()
+        except Exception:
+            log.exception("restart gagal")
+            self._spawn(self._reconnect_later())
+        finally:
+            self._restarting = False
+
+    async def _release_client(self) -> None:
+        """Lepas client lama. NewAClient memasang finalizer yang memanggil Stop(uuid) saat objeknya dibuang GC;
+        uuid-nya sama untuk client baru (db_path), jadi finalizer dilepas dan Stop dipanggil sekarang."""
+        old, self.client, self._connect_task = self.client, None, None
+        if old is None:
+            return
+        finalizer = getattr(old, "_stop_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
+        try:
+            await old.stop()
+        except Exception:
+            log.exception("menghentikan client lama gagal")
+
     async def stop(self) -> None:
         self._stopping = True
         if self.client:
@@ -98,7 +149,16 @@ class WhatsAppSession:
     async def logout(self) -> None:
         if self.client:
             await self.client.logout()
-        self.status, self.me = "FAILED", None
+        self._history("logged_out", **self._me_fields(), reason="API", source="api")
+        self.status, self.me, self.qr = "FAILED", None, None
+        self._spawn(self.restart())
+
+    def _history(self, event: str, **fields) -> None:
+        history.record(self.s.history_dir, event, self.s.session, **fields)
+
+    def _me_fields(self) -> dict:
+        me = self.me or {}
+        return {"phone": history.phone_of(me.get("id")), "pushName": me.get("pushName") or None}
 
     def _spawn(self, coro) -> None:
         t = asyncio.create_task(coro)
@@ -107,10 +167,14 @@ class WhatsAppSession:
 
     # ------------------------------------------------------------------ pesan masuk -> webhook
     async def forward_message(self, ev) -> None:
-        if "message" not in self.s.webhook_events and "*" not in self.s.webhook_events:
-            return
         payload = message_payload(ev)
         if payload is None:
+            return
+        log.info("pesan %s %s%s: %s", "keluar ke" if payload["fromMe"] else "masuk dari", payload["from"],
+                 f" ({payload['_data']['pushName']})" if payload["_data"].get("pushName") else "",
+                 preview(payload["body"], payload["hasMedia"]))
+        if "message" not in self.s.webhook_events and "*" not in self.s.webhook_events:
+            log.info("tidak diteruskan: WEBHOOK_EVENTS tidak berisi 'message'")
             return
         lid = payload["_data"].get("lid")
         if lid and payload["from"].endswith("@c.us"):
@@ -160,6 +224,16 @@ class WhatsAppSession:
         return buf.getvalue()
 
 
+def logout_reason(code) -> str:
+    """Kode alasan logout neonize -> nama (LOGGED_OUT, TEMP_BANNED, MAIN_DEVICE_GONE, ...)."""
+    try:
+        from neonize.proto.Neonize_pb2 import LoggedOut
+
+        return LoggedOut.DESCRIPTOR.fields_by_name["Reason"].enum_type.values_by_number[int(code)].name
+    except Exception:
+        return str(code)
+
+
 def message_payload(ev) -> dict | None:
     """MessageEv neonize -> payload event 'message' format WAHA. None = abaikan (status/broadcast)."""
     src = ev.Info.MessageSource
@@ -189,6 +263,13 @@ def message_payload(ev) -> dict | None:
         "_data": {"senderAlt": sender_alt, "lid": lid, "pushName": ev.Info.Pushname,
                   "isGroup": bool(src.IsGroup)},
     }
+
+
+def preview(body: str, has_media: bool, limit: int = 60) -> str:
+    """Potongan isi pesan untuk log (satu baris, maksimal `limit` karakter)."""
+    text = " ".join(body.split())
+    text = text if len(text) <= limit else text[: limit - 1] + "…"
+    return (f"[media] {text}" if has_media else repr(text)) if text or not has_media else "[media]"
 
 
 def message_text(msg) -> str:

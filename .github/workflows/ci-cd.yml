@@ -79,7 +79,7 @@ jobs:
           rsync -az --delete \
             --exclude '.git/' --exclude '.github/' \
             --exclude '.env' --exclude '.env.*' --include '.env.example' \
-            --exclude '.venv/' --exclude 'data/' --exclude 'tests/' \
+            --exclude '.venv/' --exclude 'data/' --exclude 'log/' --exclude 'tests/' \
             --exclude '__pycache__/' --exclude '.pytest_cache/' \
             --exclude 'wa_gateway.txt' \
             ./ "vps:$APP_DIR/"
@@ -94,6 +94,8 @@ jobs:
             exit 1
           fi
           echo "$GIT_SHA" > REVISION
+          # riwayat login ditulis container (user uid 10001) ke folder host ini
+          mkdir -p log/log_history && chmod 0777 log/log_history
           docker compose up -d --build --remove-orphans
           docker image prune -f >/dev/null
 

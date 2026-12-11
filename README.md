@@ -28,9 +28,10 @@ your app ──POST /api/sendText (X-Api-Key)──► wa_gateway ──WA──
 ## Design notes
 
 - **One session per container.** The login state lives in SQLite (`/data/session.db`, Docker volume), so restarts do not need a new QR scan.
-- **Reconnects** automatically 15 s after the connection drops; after a logout a new QR appears on `/qr`.
+- **Reconnects** automatically 15 s after the connection drops; after a logout (from the phone or the API) the client restarts by itself and a new QR appears on `/qr` within a few seconds.
+- **Login history:** every QR shown, successful pairing, connection and logout is appended to `log/log_history/YYYY-MM-DD.jsonl` (one JSON object per line: `time`, `event` = `qr_shown` | `paired` | `pair_failed` | `connected` | `logged_out`, `session`, `phone`, `pushName`, and for logouts `reason` + `source` = `phone` | `api` | `startup`). On the VPS it is the host folder `/home/deploy/apps/gw/log/log_history/`. Set `HISTORY_DIR=` empty to turn it off.
 - **Security:** every `/api` call needs `X-Api-Key` (constant-time compare), `/qr` needs Basic auth, webhooks are HMAC-signed, the container runs as a non-root user, and Nginx hides `/docs`.
-- **Testable without WhatsApp:** neonize is imported only when the session starts; tests use a fake session and `httpx.MockTransport` (`pytest`, 13 tests).
+- **Testable without WhatsApp:** neonize is imported only when the session starts; tests use a fake session and `httpx.MockTransport` (`pytest`, 23 tests).
 
 ## Run locally
 

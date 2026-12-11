@@ -11,7 +11,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
-RUN useradd --create-home --uid 10001 gateway && mkdir -p /data && chown gateway /data
+RUN useradd --create-home --uid 10001 gateway && mkdir -p /data /app/log/log_history \
+    && chown gateway /data /app/log/log_history
 USER gateway
 
 EXPOSE 3000

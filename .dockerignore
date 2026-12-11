@@ -3,6 +3,7 @@
 .venv
 .git
 data
+log
 tests
 __pycache__
 .pytest_cache
